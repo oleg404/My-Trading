@@ -169,7 +169,9 @@ class StockPoolTest(unittest.TestCase):
                 mock.patch.object(backtests.watchlist, "load", return_value=["NVDA"]), \
                 mock.patch.object(backtests.watchlist, "_row", side_effect=row) as screened:
             self.assertEqual([m["ticker"] for m in backtests.movers(3)], ["UP", "DOWN"])   # QUIET took a slot and showed no signal
-            self.assertEqual([c.args[0] for c in screened.call_args_list], ["UP", "DOWN", "QUIET"])
+            # which three were screened, not in what order: they are screened on six threads at once, and only the
+            # rows that come back are in order
+            self.assertCountEqual([c.args[0] for c in screened.call_args_list], ["UP", "DOWN", "QUIET"])
             self.assertEqual([m["ticker"] for m in backtests.movers(30)], ["UP", "DOWN", "BUSY"])
             backtests.movers(30)
             self.assertEqual(screened.call_count, 7)     # the second ask of the same depth came from the cache
