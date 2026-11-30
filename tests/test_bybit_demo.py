@@ -32,6 +32,7 @@ import store  # noqa: E402
 
 MARKETS = [("BTCUSDT", "0.001", "0.001"), ("SOLUSDT", "0.1", "0.1"), ("1000BONKUSDT", "100", "100")]
 PRICES = {"BTCUSDT": 60000.0, "SOLUSDT": 200.0, "1000BONKUSDT": 0.02}
+TICKS = {"BTCUSDT": "0.1", "SOLUSDT": "0.01", "1000BONKUSDT": "0.000001"}
 REAL_SEND = bybit_demo._send
 ok = lambda result: {"retCode": 0, "retMsg": "OK", "result": result}
 
@@ -40,8 +41,8 @@ class Exchange:
     """Stands in for bybit_demo._send. Keeps the demo account's positions and every call it was sent."""
 
     def __init__(self):
-        self.calls, self.orders, self.fills, self.positions = [], [], {}, {}
-        self.refuse = self.bad_key = self.down = self.slow_fills = False
+        self.calls, self.orders, self.fills, self.positions, self.stops, self.stop_calls = [], [], {}, {}, {}, []
+        self.refuse = self.bad_key = self.down = self.slow_fills = self.refuse_stop = False
 
     def __call__(self, method, url, headers, data):
         self.calls.append({"method": method, "url": url, "headers": headers, "data": data})
@@ -52,7 +53,8 @@ class Exchange:
         if parts.path == "/v5/market/instruments-info":
             return ok({"nextPageCursor": "", "list": [
                 {"symbol": s, "quoteCoin": "USDT", "status": "Trading", "contractType": "LinearPerpetual",
-                 "lotSizeFilter": {"qtyStep": step, "minOrderQty": least, "minNotionalValue": "5"}} for s, step, least in MARKETS]
+                 "lotSizeFilter": {"qtyStep": step, "minOrderQty": least, "minNotionalValue": "5"}, "priceFilter": {"tickSize": TICKS[s]}}
+                for s, step, least in MARKETS]
                 + [{"symbol": "ETHUSDC", "quoteCoin": "USDC", "status": "Trading", "contractType": "LinearPerpetual", "lotSizeFilter": {}}]})
         if self.bad_key:
             return {"retCode": 10003, "retMsg": "API key is invalid."}
@@ -62,7 +64,17 @@ class Exchange:
             wanted = [s for s in self.positions if query.get("symbol") in (None, s)]
             return ok({"nextPageCursor": "", "list": [
                 {"symbol": s, "side": "Buy" if self.positions[s] > 0 else "Sell" if self.positions[s] < 0 else "", "size": str(abs(self.positions[s])),
-                 "avgPrice": str(PRICES[s]), "unrealisedPnl": "1.5", "curRealisedPnl": "-0.2", "liqPrice": ""} for s in wanted]})
+                 "avgPrice": str(PRICES[s]), "unrealisedPnl": "1.5", "curRealisedPnl": "-0.2", "liqPrice": "",
+                 "stopLoss": self.stops.get(s, "") if self.positions[s] else ""} for s in wanted]})
+        if parts.path == "/v5/position/trading-stop":
+            ask = json.loads(data)
+            self.stop_calls.append(ask)
+            if self.refuse_stop:
+                return {"retCode": 10001, "retMsg": "StopLoss should be higher than the base price"}
+            if self.stops.get(ask["symbol"]) == ask["stopLoss"]:
+                return {"retCode": 34040, "retMsg": "not modified"}
+            self.stops[ask["symbol"]] = ask["stopLoss"]
+            return ok({})
         if parts.path == "/v5/order/create":
             order = json.loads(data)
             if self.refuse:

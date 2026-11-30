@@ -121,6 +121,7 @@ class WorkflowTest(unittest.TestCase):
         self.journal = mock.patch.object(lessons, "journal", return_value=[])   # no closed trades unless a test gives some
         self.journal.start()
         mock.patch.object(risk, "snapback", return_value=QUIET).start()  # no snapback unless a test sets one
+        mock.patch.object(risk, "stalled", return_value={"sides": [], "why": ""}).start()  # no stalled move unless a test sets one
         mock.patch.object(market_hours, "is_open", return_value=True).start()  # the tests do not depend on the clock
 
     def tearDown(self):

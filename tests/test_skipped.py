@@ -166,6 +166,20 @@ class RefreshTest(unittest.TestCase):
         rep = skipped.report()
         self.assertEqual((rep["markets"][0]["all"]["n"], rep["markets"][0]["all"]["wins"], len(rep["recent"])), (2, 1, 2))
 
+    def test_a_result_that_is_no_number_is_settled_again(self):
+        nan = float("nan")
+        self.addCleanup(lambda: skipped.FILE.unlink(missing_ok=True))
+        store.write_json(skipped.FILE, [rec(pct=nan, outcome="timeout", at=time.time() - 5 * 86400),
+                                        rec(stopPct=nan, targetPct=nan, at=time.time() - 5 * 86400)])
+        today = date.today()
+        made = [{"date": (today - timedelta(days=40 - i)).isoformat(), "high": 101.0, "low": 99.0, "close": 100.0} for i in range(40)]
+        made.append({"date": today.isoformat(), "high": 105.0, "low": 100.0, "close": 104.5})
+        with mock.patch.object(store, "daily_bars", return_value=made):
+            skipped.refresh()
+        for r in skipped.load():
+            self.assertEqual((r["outcome"], r["pct"], r["stopPct"]), ("target", 4.0, 2.0))
+        self.assertEqual(skipped.report()["markets"][0]["all"]["avgPct"], 4.0)
+
 
 if __name__ == "__main__":
     unittest.main()

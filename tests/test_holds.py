@@ -1,7 +1,7 @@
 """Offline tests for the desk's three holds, added after the losses of Nov 23 2026: the market-hours rule
 (market_hours.py: stock passes trade only while the market is open), the per-book brake (workflow_rules.brake:
 three stop-outs in a day, no new trade in that book), the snapback (risk.snapback: no new trade on the side a
-bounce runs against) with its guard (bounce_guard.py: half of each position already on that side closed, once),
+bounce runs against) with its guard (bounce_guard.py: each position already on that side closed),
 and the blank closes the regime used to read. No model, no network.
 
 Run (from the tradingagents folder, so its package wins over the repo folder of the same name):
@@ -19,6 +19,7 @@ import test_workflows as tw  # noqa: E402  sets the desk's home first; imported 
 from test_workflows import pick, regime, scan, studied  # noqa: E402
 
 import bounce_guard  # noqa: E402
+import lessons  # noqa: E402
 import market_hours  # noqa: E402
 import portfolios  # noqa: E402
 import risk  # noqa: E402
@@ -57,11 +58,11 @@ class MarketHoursTest(unittest.TestCase):
 
 
 class SnapbackTest(unittest.TestCase):
-    def test_a_bounce_of_six_percent_off_the_low_blocks_new_shorts(self):
-        s = risk.snapback_from("crypto", [100.0, 94.0, 95.0, 99.64])  # 6.0% above the low
+    def test_a_bounce_of_five_percent_off_the_low_blocks_new_shorts(self):
+        s = risk.snapback_from("crypto", [100.0, 94.0, 95.0, 98.7])  # 5.0% above the low
         self.assertEqual(s["sides"], ["short"])
-        self.assertIn("BTC-USD is 6% above its 72-hour low", s["why"])
-        self.assertEqual(risk.snapback_from("crypto", [100.0, 94.0, 99.4])["sides"], [])  # 5.7%: not yet
+        self.assertIn("BTC-USD is 5% above its 72-hour low", s["why"])
+        self.assertEqual(risk.snapback_from("crypto", [100.0, 94.0, 98.5])["sides"], [])  # 4.8%: not yet
 
     def test_a_drop_off_the_high_blocks_new_longs_and_a_swing_both_ways_blocks_both(self):
         self.assertEqual(risk.snapback_from("crypto", [100.0, 106.0, 99.6])["sides"], ["long"])
@@ -123,19 +124,20 @@ class HoldsTest(unittest.TestCase):
         self.assertEqual((by["SOL-USD"]["action"], by["SOL-USD"]["reason"]), ("skipped", "snapback"))
         self.assertEqual(by["BTC-USD"]["action"], "opened")  # the other side stays open
 
-    def test_the_guard_closes_half_of_each_position_the_snapback_runs_against_once(self):
+    def test_the_guard_closes_each_position_the_snapback_runs_against(self):
         self.hold("SOL-USD", "sell", 2.0)
         self.hold("ETH-USD", "buy", 0.1)
         snap = {"sides": ["short"], "up": 7.0, "down": 1.0, "why": "BTC-USD is 7% above its 72-hour low"}
         notify = mock.Mock()
         with mock.patch.object(risk, "snapback", return_value=snap):
-            done = bounce_guard.protect(notify, today="2026-11-23")
-            self.assertEqual(bounce_guard.protect(notify, today="2026-11-23"), [])  # once per position
-        self.assertEqual([(d["ticker"], d["closed"]) for d in done if d["portfolio"] == self.book()["name"]], [("SOL-USD", 1.0)])
+            done = bounce_guard.protect(notify)
+            self.assertEqual(bounce_guard.protect(notify), [])  # nothing left on that side
+        self.assertEqual([(d["ticker"], d["closed"]) for d in done if d["portfolio"] == self.book()["name"]], [("SOL-USD", 2.0)])
         pos = {p["ticker"]: p for p in self.book()["positions"]}
-        self.assertEqual((pos["SOL-USD"]["quantity"], pos["SOL-USD"]["snapback_half"], pos["SOL-USD"]["trimmed"]), (-1.0, "2026-11-23", "2026-11-23"))
+        self.assertNotIn("SOL-USD", pos)  # the whole short is closed, also one an earlier guard had halved
         self.assertEqual(pos["ETH-USD"]["quantity"], 0.1)  # a long is on the snapback's side: left alone
-        self.assertTrue(self.book()["trades"][0]["note"].startswith("Snapback guard: closed half."))
+        self.assertTrue(self.book()["trades"][0]["note"].startswith("Snapback guard: closed. BTC-USD is 7%"))
+        self.assertEqual(lessons.round_trips(self.book()["trades"])[-1]["exitKind"], "guard")
 
     def test_without_a_snapback_the_guard_does_nothing(self):
         self.hold("SOL-USD", "sell", 2.0)

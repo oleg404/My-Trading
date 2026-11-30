@@ -50,6 +50,7 @@ class PositionReviewTest(unittest.TestCase):
                   mock.patch.object(claude_review, "ready", return_value={"ready": True, "reason": ""}),
                   mock.patch.object(risk, "regime", return_value={"side": None, "strength": None}),
                   mock.patch.object(risk, "snapback", return_value={"sides": [], "up": 1.0, "down": 1.0, "why": ""}),
+                  mock.patch.object(risk, "stalled", return_value={"sides": [], "why": ""}),
                   mock.patch.object(market_hours, "is_open", return_value=True)):
             p.start(); self.addCleanup(p.stop)
         with quotes():
