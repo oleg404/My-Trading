@@ -14,6 +14,8 @@ from datetime import date, timedelta
 from pathlib import Path
 from unittest import mock
 
+import pandas
+
 HOME = tempfile.mkdtemp(prefix="desk-checks-")
 os.environ["TRADINGAGENTS_HOME"] = HOME
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tradingagents" / "dashboard"))
@@ -23,6 +25,7 @@ import market_hours  # noqa: E402
 import portfolios  # noqa: E402
 import position_review  # noqa: E402
 import store  # noqa: E402
+import watchlist  # noqa: E402
 
 TODAY = date.today().isoformat()
 IN_THREE = (date.today() + timedelta(days=portfolios.REVIEW_DAYS)).isoformat()
@@ -211,6 +214,26 @@ class AutoReviewTest(unittest.TestCase):
         notes = {i["ticker"]: i["notes"] for i in result["items"]}
         self.assertTrue(any(n.startswith("REVIEW RUNNING") for n in notes["LTC-USD"]))
         self.assertEqual(notes["AXS-USD"], ["on plan"])
+
+    def test_one_ticker_that_breaks_its_indicators_does_not_stop_the_check(self):
+        watchlist._screen.clear()
+        broken = lambda t: (_ for _ in ()).throw(ZeroDivisionError("float division by zero")) if t == "AXS-USD" else {"error": None, "bias": None}
+        with quotes(**{"LTC-USD": 52.0, "AXS-USD": 0.81}), mock.patch.object(watchlist, "_row", side_effect=broken):
+            result = checks.run_check()
+        self.assertEqual(sorted(i["ticker"] for i in result["items"]), ["AXS-USD", "LTC-USD"])
+
+
+class SubCentCoinTest(unittest.TestCase):
+    def test_daily_bars_rounded_to_zero_give_no_indicators_instead_of_a_crash(self):
+        # Yahoo rounds daily bars to six decimals, so a coin at 3e-07 has a year of closes at 0.0 and a live last bar.
+        days = pandas.date_range("2025-12-01", periods=120, freq="D")
+        frame = pandas.DataFrame({"Open": 0.0, "High": 0.0, "Low": 0.0, "Close": 0.0, "Volume": 1e9}, index=days)
+        frame.iloc[-1, frame.columns.get_loc("Close")] = 3e-07
+        with mock.patch("yfinance.Ticker") as ticker:
+            ticker.return_value.history.return_value = frame
+            row = watchlist._row("BTT-USD")
+        self.assertEqual((row["price"], row["signals"], row["bias"]), (None, [], None))
+        self.assertIn("round to zero", row["error"])
 
 
 if __name__ == "__main__":

@@ -527,6 +527,34 @@ class WorkflowTest(unittest.TestCase):
             workflows.execute(w["id"], "manual")
         run = workflows._load(w["id"])["runs"][0]
         self.assertEqual((run["status"], run["notes"], run["error"], run["decisions"]), ("done", ["Nothing new to study."], None, []))
+        workflows.checks.notify.assert_not_called()  # a quiet pass is not news
+        workflows.delete(w["id"])
+
+    def test_a_pass_that_times_out_cancels_its_scan_so_the_next_pass_gets_the_slot(self):
+        w = workflows.create({"name": "Stuck", "portfolio": self.pid})["workflows"][-1]
+        with mock.patch.object(workflows, "SCAN_TIMEOUT", 0), mock.patch.object(workflows, "STEP", 0), \
+                mock.patch.object(daily_scan, "overview", return_value={"running": None}), \
+                mock.patch.object(daily_scan, "start", return_value="s" * 32), \
+                mock.patch.object(daily_scan, "get", return_value={"id": "s" * 32, "status": "running", "skipped": []}), \
+                mock.patch.object(daily_scan, "cancel") as cancel:
+            workflows.execute(w["id"], "scheduled")
+        run = workflows._load(w["id"])["runs"][0]
+        self.assertEqual((run["status"], run["error"]), ("failed", "The scan did not finish within six hours."))
+        cancel.assert_called_once_with("s" * 32)
+        workflows.delete(w["id"])
+
+    def test_a_failed_pass_says_so_and_a_scan_that_already_ended_is_left_alone(self):
+        w = workflows.create({"name": "Broken", "portfolio": self.pid})["workflows"][-1]
+        def fails(w, run):
+            run["scan"] = "s" * 32
+            raise ValueError("The scan ended failed: Failed to authenticate")
+        with mock.patch.object(workflows, "_scan", side_effect=fails), \
+                mock.patch.object(daily_scan, "cancel", side_effect=ValueError("That scan is not running.")):
+            workflows.execute(w["id"], "scheduled")
+        self.assertEqual(workflows._load(w["id"])["runs"][0]["status"], "failed")
+        title, text = workflows.checks.notify.call_args.args
+        self.assertEqual(title, "Workflow Broken failed")
+        self.assertIn("Failed to authenticate", text)
         workflows.delete(w["id"])
 
     def test_next_run_and_recover(self):
