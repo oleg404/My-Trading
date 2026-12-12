@@ -56,6 +56,22 @@ class MarketHoursTest(unittest.TestCase):
             self.assertEqual(market_hours.next_open("stocks", now), now)
             self.assertIn("closed until Mon Nov 30 09:30", market_hours.words("stocks", ny(2026, 11, 28, 9, 0)))
 
+    def test_the_time_left_to_the_close(self):
+        self.assertEqual(market_hours.closes_in("stocks", ny(2026, 11, 24, 15, 35)), 25 * 60)
+        self.assertEqual(market_hours.closes_in("stocks", ny(2026, 11, 27, 12, 0)), 60 * 60)   # a half day closes at one
+        self.assertIsNone(market_hours.closes_in("stocks", ny(2026, 11, 24, 16, 0)))           # at the close
+        self.assertIsNone(market_hours.closes_in("stocks", ny(2026, 11, 28, 12, 0)))           # a Saturday
+        self.assertIsNone(market_hours.closes_in("crypto", ny(2026, 11, 24, 15, 35)))          # coins never close
+
+    def test_a_stock_pass_that_would_end_after_the_close_is_too_late(self):
+        stock, coin = {"market": "stocks"}, {"market": "crypto"}
+        self.assertIsNone(workflows.too_late(stock, ny(2026, 11, 24, 13, 35)))
+        self.assertIsNone(workflows.too_late(stock, ny(2026, 11, 24, 15, 0)))    # an hour left: it still fits
+        self.assertIn("closes in 25 minutes", workflows.too_late(stock, ny(2026, 11, 24, 15, 35)))
+        self.assertIn("closes in 30 minutes", workflows.too_late(stock, ny(2026, 11, 27, 12, 30)))  # a half day
+        self.assertIsNone(workflows.too_late(stock, ny(2026, 11, 28, 15, 35)))   # closed: the market-hours rule says so
+        self.assertIsNone(workflows.too_late(coin, ny(2026, 11, 24, 15, 35)))
+
 
 class SnapbackTest(unittest.TestCase):
     def test_a_bounce_of_five_percent_off_the_low_blocks_new_shorts(self):
@@ -167,6 +183,16 @@ class HoldsTest(unittest.TestCase):
         with mock.patch.object(market_hours, "is_open", REAL_IS_OPEN):
             workflows.defer(w["id"], ny(2026, 11, 28, 9, 0))  # a Saturday
         self.assertEqual(workflows._load(w["id"])["nextRun"], ny(2026, 11, 30, 9, 30) + workflows.DEFER_AFTER_OPEN)
+        workflows.delete(w["id"])
+
+    def test_a_stock_pass_due_in_the_last_hour_waits_for_the_next_open(self):
+        pid = portfolios.create({"name": f"Any {self._testMethodName}"[:40], "rule": "any", "cash": 10000, "activate": True})["active"]
+        w = workflows.create({"name": "Stocks late", "portfolio": pid, "market": "stocks"})["workflows"][-1]
+        late = ny(2026, 11, 24, 15, 35)  # a Tuesday, 25 minutes before the close
+        with mock.patch.object(market_hours, "is_open", REAL_IS_OPEN):
+            self.assertIn("closes in 25 minutes", workflows.held_back(w, portfolios.book(pid), late))  # a pass by hand says why
+            workflows.defer(w["id"], late)
+        self.assertEqual(workflows._load(w["id"])["nextRun"], ny(2026, 11, 25, 9, 30) + workflows.DEFER_AFTER_OPEN)
         workflows.delete(w["id"])
 
 

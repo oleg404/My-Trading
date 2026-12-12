@@ -68,6 +68,52 @@ class RoundTripTest(unittest.TestCase):
     def test_an_open_position_is_not_a_closed_trade(self):
         self.assertEqual(lessons.round_trips([t(1, "ZEC-USD", "buy", 2.6881, 1223.56, "review")]), [])
 
+    def test_a_part_closed_while_the_rest_is_held_is_marked(self):
+        trips = lessons.round_trips([t(1, "SOL-USD", "sell", 10, 200.0), t(2, "SOL-USD", "buy", 5, 190.0, "Review: Claude closed half."),
+                                     t(3, "ETH-USD", "buy", 1, 4000.0), t(4, "ETH-USD", "sell", 1, 4100.0)])
+        self.assertEqual({r["ticker"]: r["stillOpen"] for r in trips}, {"SOL-USD": True, "ETH-USD": False})
+
+
+class StrictRecordTest(unittest.TestCase):
+    def test_halves_join_into_one_position_and_pay_the_fees(self):
+        trips = lessons.round_trips([t(1, "SOL-USD", "sell", 10, 200.0, "Workflow X: opened short at score 60"),
+                                     t(2, "SOL-USD", "buy", 5, 210.0, "Review: Claude closed half."),     # -50
+                                     t(3, "SOL-USD", "buy", 5, 180.0, "Auto COVER: target 180 reached")], "Coins")  # +100
+        graded, counts = lessons.strict(trips)
+        self.assertEqual((len(trips), len(graded), counts["joined"]), (2, 1, 1))
+        r = graded[0]
+        self.assertAlmostEqual(r["pnl"], 50.0 - 2000.0 * 0.002)    # 0.2% of the 2,000 it cost
+        self.assertAlmostEqual(r["pct"], 2.3)
+        self.assertEqual((r["pieces"], r["exitKind"], r["score"], r["quantity"], r["exit"]), (2, "target", 60, 10, 195.0))
+
+    def test_a_paper_win_smaller_than_the_fees_is_a_loss(self):
+        trips = lessons.round_trips([t(1, "CRV-USD", "sell", 1000, 1.0), t(2, "CRV-USD", "buy", 1000, 0.9985)])  # +0.15%
+        self.assertGreater(trips[0]["pnl"], 0)
+        self.assertLess(lessons.strict(trips)[0][0]["pnl"], 0)      # under 0.2% of fees
+        stock = lessons.round_trips([t(1, "AMD", "buy", 10, 100.0), t(2, "AMD", "sell", 10, 100.15)])
+        self.assertGreater(lessons.strict(stock)[0][0]["pnl"], 0)  # stocks pay 0.1%
+
+    def test_a_partly_closed_position_waits_and_a_trip_without_an_open_is_ungraded(self):
+        trips = lessons.round_trips([t(1, "SOL-USD", "sell", 10, 200.0), t(2, "SOL-USD", "buy", 5, 190.0)])
+        trips.append({"ticker": "OLD-USD", "market": "crypto", "pnl": 5.0, "entry": 1.0, "quantity": 1, "opened": None, "closed": 9})
+        graded, counts = lessons.strict(trips)
+        self.assertEqual((graded, counts["pending"], counts["ungraded"]), ([], 1, 1))
+        note = lessons.strict_note(counts, "crypto")
+        self.assertIn("1 part close of positions still held wait for the rest", note)
+        self.assertIn("1 without an open price or time left out", note)
+        self.assertIn("never counted here", note)
+
+    def test_the_strict_record_feeds_the_context_only_when_asked(self):
+        now = time.time()
+        log = [t(now - 100 * i, f"T{i}-USD", "sell", 100, 10.0) for i in range(1, 5)] + \
+              [t(now - 100 * i + 50, f"T{i}-USD", "buy", 100, 10.2 if i > 1 else 9.99) for i in range(1, 5)]
+        trips = lessons.round_trips(log, "Coins")   # three losses, then a win of 0.1% (the newest)
+        with mock.patch.object(lessons, "journal", return_value=trips), mock.patch.object(risk, "regime", return_value={"why": "no clear regime"}):
+            self.assertEqual(lessons.context("crypto", with_regime=False)["streak"], 0)
+            self.assertEqual(lessons.context("crypto", with_regime=False, strict_on=True)["streak"], 4)
+            said = lessons.brief("crypto", strict_on=True)["desk_record"]
+        self.assertTrue(said[-1].startswith("Strict record on coins: 4 whole positions, each after 0.2%"))
+
 
 class LearnTest(unittest.TestCase):
     def test_nothing_changes_under_four_trades(self):

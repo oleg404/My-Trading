@@ -324,6 +324,88 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(run["decisions"][0]["reason"], "full")
         self.assertIn("already holds 1 of", run["decisions"][0]["note"])
 
+    def test_a_stub_under_half_size_does_not_take_a_slot(self):
+        self.w["maxPositions"] = 1
+        self.hold("SOL-USD", "sell", 2.5)                          # 5%: the workflow's one slot
+        run = self.run_pass(scan([studied("BTC-USD")], [pick("BTC-USD", "STRONG BUY", "long")]))
+        self.assertEqual(run["decisions"][0]["reason"], "full")
+        self.closed("SOL-USD", "buy", 1.25, "Review: Claude closed half.")   # a half (2.5%) still takes it
+        self.assertEqual(workflows.slots(self.w, self.book(), 10000.0), ["SOL-USD"])
+        self.closed("SOL-USD", "buy", 0.625, "Review: Claude closed half.")  # a quarter (1.25%) is a stub
+        self.assertEqual(workflows.slots(self.w, self.book(), 10000.0), [])
+        self.assertEqual(workflows.outlook(self.w, self.book(), None)["stubs"], 1)
+        run = self.run_pass(scan([studied("BTC-USD")], [pick("BTC-USD", "STRONG BUY", "long")]))
+        self.assertEqual(run["decisions"][0]["action"], "opened")
+        self.assertEqual(len(self.book()["positions"]), 2)
+
+    def test_risk_sizing_is_off_by_default_and_checked(self):
+        self.assertEqual((self.w["riskSizing"], self.w["riskPct"], self.w["strictRecord"]), (False, 0.4, False))
+        with self.assertRaisesRegex(ValueError, "Risk per trade must be between 0.1 and 2"):
+            workflows.clean({"name": "x", "portfolio": self.pid, "riskPct": 3})
+        run = self.run_pass(scan([studied("BTC-USD", review_id="c" * 32)], [pick("BTC-USD", "STRONG BUY", "long")]))
+        self.assertEqual(run["decisions"][0]["pct"], 5.0)              # off: the flat size, whatever the stop
+        self.assertNotIn("size_pct", self.book()["positions"][0])
+
+    def test_risk_sizing_gives_a_far_stop_fewer_shares_and_never_more_than_the_size(self):
+        self.w.update(riskSizing=True, riskPct=0.1)
+        run = self.run_pass(scan([studied("BTC-USD", review_id="c" * 32)], [pick("BTC-USD", "STRONG BUY", "long")]))
+        d = run["decisions"][0]
+        self.assertEqual((d["action"], d["pct"]), ("opened", 3.33))   # Claude's stop is 3% away: 0.1 / 3 of the book
+        self.assertAlmostEqual(d["quantity"], 0.0033, places=4)
+        self.assertIn("0.1% at risk with the stop 3.0% away", d["note"])
+        self.assertIn("0.1% at risk", self.book()["trades"][0]["note"])
+        self.assertEqual(self.book()["positions"][0]["size_pct"], 3.33)  # kept, so its review tops it up to this and no more
+        self.w["riskPct"] = 0.5   # 0.5 / 3 is 16.7%: the size per trade still caps it
+        run = self.run_pass(scan([studied("ETH-USD")], [pick("ETH-USD", "STRONG BUY", "long")]))
+        eth = next(h for h in self.book()["positions"] if h["ticker"] == "ETH-USD")
+        self.assertEqual((run["decisions"][0]["pct"], eth["size_pct"]), (5.0, 5.0))
+
+    def test_a_stop_too_far_for_the_risk_per_trade_is_skipped(self):
+        self.review.stop()
+        self.w.update(riskSizing=True, riskPct=0.1, stopPct=25.0, targetPct=50.0)
+        with mock.patch.object(claude_review, "get", return_value={"review": {}}):
+            run = self.run_pass(scan([studied("SOL-USD")], [pick("SOL-USD", "STRONG BUY", "long")]))
+        self.review.start()
+        d = run["decisions"][0]
+        self.assertEqual((d["action"], d["reason"], run["opened"]), ("skipped", "risk", 0))  # 0.1 / 25 is 0.4% of the book
+        self.assertIn("the stop is 25.0% away", d["note"])
+        import workflow_rules
+        self.assertNotIn("risk", workflow_rules.ROOM)  # it rests a day like any skip on merit
+
+    def test_a_risk_sized_position_tops_up_to_its_own_size_and_keeps_its_slot(self):
+        import workflow_rules
+        self.w.update(riskSizing=True, riskPct=0.4, maxPositions=1)
+        portfolios.record_trade({"portfolio": self.pid, "ticker": "SOL-USD", "side": "buy", "quantity": 0.5, "price": 200.0, "stop": 190.0,
+                                 "target": 230.0, "workflow": self.w["id"], "sizePct": 2.0, "note": "Workflow first: probe long"})  # 1% of 2%
+        self.assertEqual(workflows.slots(self.w, self.book(), 10000.0), ["SOL-USD"])  # half of its own 2%: a slot
+        self.assertEqual(workflows.slots(dict(self.w, riskSizing=False), self.book(), 10000.0), [])  # 1% of a flat 5%: a stub
+        run = self.run_pass(scan([studied("SOL-USD")], [pick("SOL-USD", "STRONG BUY", "long")]))
+        d = run["decisions"][0]
+        self.assertEqual((d["action"], d["pct"]), ("added", 1.0))       # up to its 2%, not the flat 5%
+        self.assertAlmostEqual(self.book()["positions"][0]["quantity"], 1.0, places=4)
+        workflows._save(self.w)   # its review reads the workflow's file
+        pos = self.book()["positions"][0]
+        self.assertEqual(workflow_rules.full_size(pos), 2.0)
+        workflows._save(dict(self.w, riskSizing=False))  # turned off: back to the size per trade
+        self.assertEqual(workflow_rules.full_size(pos), 5.0)
+        workflows._file(self.w["id"]).unlink()
+
+    def test_a_strict_record_sets_the_bar_from_whole_positions_after_fees(self):
+        now = time.time()
+        trip = lambda pnl, i: {"book": "Coins", "ticker": f"T{i}-USD", "market": "crypto", "side": "short", "quantity": 100.0, "entry": 10.0,
+                               "exit": 10.0, "pnl": pnl, "pct": pnl / 10, "opened": now - 7200 + i, "closed": now - 3600 + i, "stillOpen": False,
+                               "probe": False, "parts": {}, "exitKind": "manual", "withRegime": None}
+        self.journal.stop()
+        with mock.patch.object(lessons, "journal", return_value=[trip(-10.0, 1), trip(-10.0, 2), trip(-10.0, 3), trip(1.0, 4)]):
+            self.assertEqual(workflows.outlook(self.w, self.book(), None)["bar"], 50)   # a +0.1% win ends the streak
+            self.w["strictRecord"] = True
+            out = workflows.outlook(self.w, self.book(), None)                        # after 0.2% of fees it is a loss
+            self.assertEqual((out["bar"], out["streak"]), (65, 4))
+            run = self.run_pass(scan([studied("BTC-USD")], [pick("BTC-USD", "STRONG BUY", "long")]))
+        self.journal.start()
+        self.assertEqual(run["bar"], 65)
+        self.assertTrue(any(s.startswith("Strict record on coins: 4 whole positions") for s in run["learned"]))
+
     def test_strong_sell_opens_a_short_unless_shorts_are_off(self):
         self.w["allowShort"] = False
         run = self.run_pass(scan([studied("SOL-USD", lean="short")], [pick("SOL-USD", "STRONG SELL", "short")]))
@@ -494,10 +576,10 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(workflows.pull_reviews(self.pid, left, "2026-11-10"), [])  # reviewed today already: once a day
 
     def test_a_full_book_runs_no_scan_but_still_checks_its_positions(self):
-        self.hold("SOL-USD", "sell", reviewBy="2030-01-01")
+        self.hold("SOL-USD", "sell", 2.5, reviewBy="2030-01-01")  # 5% of the book: a full slot
         self.assertIsNone(workflows.no_room(self.w, self.book()))
-        with mock.patch.object(risk, "MAX_INVESTED_PCT", 2.0):
-            self.assertIn("2% invested, the desk's limit", workflows.no_room(self.w, self.book()))
+        with mock.patch.object(risk, "MAX_INVESTED_PCT", 5.0):
+            self.assertIn("5% invested, the desk's limit", workflows.no_room(self.w, self.book()))
         self.w["maxPositions"] = 1
         self.assertIn("already holds its 1 positions", workflows.no_room(self.w, self.book()))
         run = {"id": "r" * 32, "decisions": [], "stage": ""}

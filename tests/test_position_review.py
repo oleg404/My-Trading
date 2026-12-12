@@ -88,6 +88,20 @@ class PositionReviewTest(unittest.TestCase):
         self.assertTrue(trade["note"].startswith("Review: Claude closed half. The agents went to Hold"))
         notify.assert_called_once()
 
+    def test_a_second_cut_closes_the_rest(self):
+        answer = {"action": "CLOSE HALF", "confidence": "medium", "reason": "The agents now call Buy."}
+        first = position_review.apply("main", "LINK-USD", answer, 10.44)
+        self.assertEqual((first["closed"], first["rest"]), (13.8284, False))
+        with quotes(**{"LINK-USD": 10.30}), mock.patch.object(claude_review, "ask", return_value=(answer, [])):
+            done = position_review.judge("main", "LINK-USD", JOB, notify := mock.Mock())
+        self.assertEqual((done["closed"], done["rest"]), (13.8284, True))
+        self.assertIsNone(self.position())  # nothing left to hold a slot
+        trade = portfolios.book()["trades"][0]
+        self.assertEqual((trade["side"], trade["quantity"], trade["price"]), ("buy", 13.8284, 10.30))
+        self.assertTrue(trade["note"].startswith(f"Review: Claude closed the rest, halved on {TODAY}."))
+        self.assertIn("Closed the rest of LINK-USD", notify.call_args.args[0])
+        self.assertIn("closes all of what", position_review.SYSTEM)
+
     def test_hold_changes_nothing_but_keeps_the_answer(self):
         answer = {"action": "HOLD", "confidence": "high", "reason": "The agents still say Sell."}
         with quotes(**{"LINK-USD": 10.44}), mock.patch.object(claude_review, "ask", return_value=(answer, [])):
