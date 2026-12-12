@@ -24,6 +24,7 @@ import market_hours  # noqa: E402
 import portfolios  # noqa: E402
 import risk  # noqa: E402
 import store  # noqa: E402
+import workflow_rules  # noqa: E402
 import workflows  # noqa: E402
 
 REAL_IS_OPEN = market_hours.is_open  # the tests below patch it open; the clock tests need the real one
@@ -87,6 +88,23 @@ class SnapbackTest(unittest.TestCase):
     def test_stocks_and_missing_data_have_no_snapback(self):
         self.assertEqual(risk.snapback_from("stocks", [100.0, 90.0, 99.0])["sides"], [])  # tested on coins only
         self.assertEqual(risk.snapback_from("crypto", [])["sides"], [])
+
+    def test_the_snapback_names_the_price_that_lifts_each_blocked_side(self):
+        self.assertEqual(risk.snapback_from("crypto", [45682.0, 48004.0])["clear"], {"short": 47966.1})  # 5% over the low
+        self.assertEqual(risk.snapback_from("crypto", [100.0, 90.0, 110.0, 100.0])["clear"], {"short": 94.5, "long": 104.5})
+        self.assertEqual(risk.snapback_from("crypto", [100.0, 94.0, 98.5])["clear"], {})  # nothing blocked
+
+    def test_an_empty_book_is_told_the_price_it_waits_for(self):
+        snap = risk.snapback_from("crypto", [100.0, 90.0, 110.0, 100.0])  # both sides blocked
+        with mock.patch.object(risk, "snapback", return_value=snap), \
+             mock.patch.object(risk, "regime", return_value={"side": "short", "strength": "strong"}):
+            said = workflow_rules.clears("crypto")
+        self.assertEqual(said, "New shorts open again once BTC-USD is under 94.5, unless its 72-hour low or high moves first.")
+        with mock.patch.object(risk, "snapback", return_value=snap), \
+             mock.patch.object(risk, "regime", return_value={"side": "short", "strength": "lean"}):
+            self.assertIn("; new longs open again once BTC-USD is over 104.5", workflow_rules.clears("crypto"))
+        with mock.patch.object(risk, "snapback", return_value=risk.snapback_from("crypto", [100.0, 101.0])):
+            self.assertEqual(workflow_rules.clears("crypto"), "")
 
 
 class BlankClosesTest(unittest.TestCase):
@@ -173,6 +191,11 @@ class HoldsTest(unittest.TestCase):
             self.assertIsNone(workflows.held_back(self.w, self.book()))  # no regime: longs may still open
             with mock.patch.object(risk, "regime", return_value=regime("short", "strong")):
                 self.assertIn("the other side goes against the strong regime", workflows.held_back(self.w, self.book()))
+        both = {"sides": ["short", "long"], "up": 5.3, "down": 5.5, "why": "BTC-USD is 5.3% above its 72-hour low and 5.5% below its high"}
+        with mock.patch.object(risk, "snapback", return_value=both), \
+             mock.patch.object(risk, "regime", return_value=regime("short", "lean")):
+            said = workflows.held_back(self.w, self.book())  # the snapback blocks both sides itself: no regime to blame
+            self.assertTrue(said.endswith("below its high.") and "regime" not in said, said)
         self.three_stop_outs()
         self.closed("BTC-USD", "buy", 0.004, "Auto COVER: stop 102,000.00 reached")
         self.assertIn("hit their stops", workflows.held_back(self.w, self.book()))
